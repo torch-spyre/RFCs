@@ -113,7 +113,7 @@ def wrapper(*args, **kwargs):
         return fn(*args, compiled=compiled, **kwargs)  # runs the kernel
 ```
 
-**Prototype.** A1 has been built (draft PR [#6467](https://github.com/torch-spyre/torch-spyre/pull/6467)) and measured on a card (PyTorch 2.14.1, a 64x128 fp16 `relu(x + 2*y).sum(-1)`). The "Before" column was measured again on main `45f572f0` and is unchanged:
+**Prototype.** A1 has been built (draft PR [#6467](https://github.com/torch-spyre/torch-spyre/pull/6467)) and measured on a card (PyTorch 2.14.1, a 64x128 fp16 `relu(x + 2*y).sum(-1)`). The "Before" column was measured again on main `6d195e80` and is unchanged:
 
 | Setting | Before | With A1 |
 |---|---|---|
@@ -148,7 +148,7 @@ torch-spyre inserts its subsystems into `BACKENDS["inductor"]` at import. Each h
 
 If no subsystem fixes the failure, the cause is not a registered decision (a code-generation defect, for example). The driver reports `subsystem: none` and points to `torch-spyre compare --intermediates` (Part C).
 
-Upstream's own rows must also compile on Spyre, since the search runs them too. `emulate_precision_casts` does not on main: a three-op graph fails with `Unsupported` (a type conversion without a source dtype), and `div` and `softmax` fail with "Cannot resolve target for 'truediv'". [#6414](https://github.com/torch-spyre/torch-spyre/pull/6414), which is open, fixes it.
+Upstream's own rows must also compile on Spyre, since the search runs them too. `emulate_precision_casts` did not until December 2026: a three-op graph failed with `Unsupported` (a type conversion without a source dtype), and `div` and `softmax` failed with "Cannot resolve target for 'truediv'". [#6414](https://github.com/torch-spyre/torch-spyre/pull/6414) fixed it, and the row now compiles and runs on main `6d195e80`.
 
 **Counted subsystems** (`BisectSubsystem`, binary search over applications, tried in this order):
 
@@ -162,7 +162,7 @@ Upstream's own rows must also compile on Spyre, since the search runs them too. 
 | `spyre_optional_passes` | one run of a pre-scheduling pass declared skippable | the pass is not run | pass name |
 
 * **Solver decisions are counted as candidates, not as outcomes.** Upstream's search assumes that disabling a later application leaves the earlier ones unchanged. That holds for passes and fusions, which are applied one after another. It does not hold for residency, relayout, division and tiling: the co-optimizing solve chooses them jointly, so forcing one spill makes the solver re-plan the rest. For these four, an application is one **candidate**, enumerated in program order before the solve, and "disabled" removes it from what the solver may choose. The candidate list does not depend on the solve, so the count is the same at every step.
-* **Removing a candidate is a production path.** A buffer the allocator already refuses for LX carries a residency reason such as `op not allowed`, and the solver plans around it. A disabled candidate takes the same path with the reason `disabled by bisection`.
+* **Removing a candidate is a production path.** A buffer the allocator already refuses for LX carries a residency reason such as `op not allowed`, and the solver plans around it. A disabled candidate takes the same path with the reason `disabled by bisection`. Draft [#7157](https://github.com/torch-spyre/torch-spyre/pull/7157) puts the candidate lists for all four in one place, the solve facts of its optimization graph: a buffer's `residency_reason`, an op's division menu with its `pin_reason` and the tilings its options carry, and the relayout options of each edge. Both solver families read those facts, so one filter per subsystem covers CP-SAT and simulated annealing. The filter runs inside the graph builder, after the facts and menus are read and before the tables that index into the menus are built, and a menu it shortens is marked incomplete so that simulated annealing does not generate divisions outside it. A prototype of this on #7157 removed residency, division and relayout candidates under both solvers on the card.
 * **The answer is a candidate, and the plans around it can differ more widely.** The steps that allow and refuse candidate *m* are two separate solves. The driver names candidate *m* and shows the whole `sdsc diff`; it does not claim the first line of the diff is the cause.
 * **Optional passes are declared, not inferred.** Required passes such as stickification, `insert_restickify` and `finalize_layouts` are never counted. The pass list in `CustomPreSchedulingPasses` gains a `skippable` marker, starting with `optimize_restickify_locations`, `dedup_and_promote_constants` and `elide_proven_read_copies`.
 * **Only solver-chosen coarse tiling is bisectable.** That is `auto_coarse_tiling`, off by default, so `spyre_coarse_tiling` is registered only when it is on. A tile group requested with `for_each_tile` or a `spyre_hint` is program semantics. So is a span-overflow tiling, which CP-SAT now applies inside the solve (#6456, also off by default): the op must be tiled, and its menu holds one tiling today, so there is nothing to switch off.
@@ -181,7 +181,7 @@ Upstream's own rows must also compile on Spyre, since the search runs them too. 
 
 * **They are `BinarySubsystem`s, not `ConfigChange`s.** Upstream applies a `ConfigChange` to `torch._inductor.config`, and these flags live in `torch_spyre._inductor.config`. So the Spyre compile entry point asks `disable_subsystem` for each row and patches its own config for that compile.
 * **A binary row is a coarse result.** It is reached only when no counted subsystem fixed the failure, and the driver reports it as such.
-* **There is one solver row.** CP-SAT is the baseline every other step runs under, and simulated annealing is the other solver that supports co-optimizing LX planning. The greedy, best-fit and first-fit solvers raise `ValueError` under co-optimization unless `ALLOW_EXHAUSTIVE_SEARCH=1` is set; greedy placement is still reached through `spyre_co_optimizing_lx_planning`.
+* **There is one solver row.** CP-SAT is the baseline every other step runs under, and simulated annealing is the other solver that supports co-optimizing LX planning. On main the greedy, best-fit and first-fit solvers raise `ValueError` under co-optimization unless `ALLOW_EXHAUSTIVE_SEARCH=1` is set, and greedy placement is still reached through `spyre_co_optimizing_lx_planning`. #7157 removes those solvers and that flag: `layout_solver` accepts only `cpsat` and `simulated_annealing`, and `co_optimizing_lx_planning=False` runs the same solve with every op pinned to the division work division committed. Both rows stay production paths either way.
 * **A solver swap is a hint.** It replaces the whole plan, so "fixed by simulated annealing" does not mean CP-SAT is wrong: a different plan may simply avoid a defect downstream.
 
 #### A3. Make compiles repeatable while bisecting
@@ -189,13 +189,13 @@ Upstream's own rows must also compile on Spyre, since the search runs them too. 
 A counted subsystem only works if every run enumerates the same applications in the same order, and the same restriction gives the same plan.
 
 * **Multi-worker CP-SAT is not repeatable.** A wall-clock-limited solve with several workers ends at different plans across identical runs. While bisecting, the LX solve uses one worker and a deterministic limit, OR-Tools' `max_deterministic_time`, and the wall-clock limit (`cpsat_time_limit_seconds`) is switched off. Left on, the clock races the deterministic limit, and whichever fires first decides the plan. It is slower, which is acceptable for a debugging session.
-* **The deterministic limit is measured, on a small sample.** With one worker, three builds of one model graph under `max_deterministic_time` ended at identical plans, while the wall time at the stop varied from 42.6 to 43.4 s. The same graph under a 24 s wall-clock limit ended at three different plans. torch-spyre has no setting for a deterministic limit today, so this part adds one. A limit on the number of conflicts is also deterministic with one worker, and is the fallback if `max_deterministic_time` does not repeat on more graphs. The A3 pre-check below is what catches either limit failing.
+* **The deterministic limit is measured, on a small sample.** With one worker, three builds of one model graph under `max_deterministic_time` ended at identical plans, while the wall time at the stop varied from 42.6 to 43.4 s. The same graph under a 24 s wall-clock limit ended at three different plans. torch-spyre has no setting for a deterministic limit today, so this part adds one. A limit on the number of conflicts is also deterministic with one worker, and is the fallback if `max_deterministic_time` does not repeat on more graphs. The A3 pre-check below is what catches either limit failing. The solver already drops to one worker under `torch.use_deterministic_algorithms(True)`, but that flag also changes the graph Inductor builds (one model graph went from 9326 to 8169 solver variables), so bisection does not use it. #7157 gathers the time limit, the worker count and a `deterministic` switch into one `SolveSettings` record that both families take; the deterministic limit belongs in that record, set from a Spyre setting and not from the torch flag.
 * **Equal-cost plans.** Several workers can each end at a different plan of the same cost; that is what #6600 saw. One worker removes the variation, and the uniqueness check (#5183, `enable_uniqueness_check`) explains it: after a solve that ends `OPTIMAL`, a second solve looks for a different plan of the same cost over the decision variables (residency, relayout and division, not placement). The pre-check and `torch-spyre repeat` turn it on, and report a non-unique optimum as the likely cause when plans differ. The second solve has no time limit, so the check stays off in production compiles.
 * **Simulated annealing needs no change.** Both annealers use fixed seeds and bound the search by step count, not wall-clock time. The co-optimizing annealer can now run several restarts (#6733, `sa_coopt_restarts`, default 1); restart *k* always uses the same seed and ties go to the lowest seed, so the result still repeats.
 * **Caches.** Inductor's FX graph cache is already bypassed while bisecting, and `SPYRE_KERNEL_CACHE`, which persists across runs, is bypassed explicitly. The SDSC cache only reuses content within one compile, so it cannot carry a decision between runs.
 * **Forked compiles.** Inside a `fork_inner_compiles` pool (#6262) the inner compile, LX planning included, runs in a forked child. The bisector's counters are per process, and a child's result reaches the parent only through the FX graph cache, which is bypassed while bisecting. So while bisection is enabled the pool compiles in the parent, and every application is counted in the process that runs the program.
 
-Before the first step, the driver runs `torch-spyre env --check` (Part E) and a short `torch-spyre repeat` (Part D) with no subsystem disabled, which also compares the application counts per subsystem. If either fails, it stops and says why.
+Before the first step, the driver runs `torch-spyre env --check` (Part E) and a short `torch-spyre repeat` (Part D) with no subsystem disabled, which also compares the application counts per subsystem. If either fails, it stops and says why. During the search, a step whose solve finds no plan is reported as an invalid step, not as a pass: with no plan the greedy fallback places the buffers on main, and under #7157 every buffer stays in HBM, and either can hide the defect.
 
 #### A4. A Spyre driver
 
@@ -250,7 +250,7 @@ What it answers that the raw artifacts do not:
 * **Why is this buffer in HBM?** The allocator's own reason (`op not allowed`, `spilled by solver`, `partial/offset read`).
 * **What is this placement worth?** The op's objective term, and the same term with its residency flipped.
 * **Is this core count a waste?** Cores are shown against the compile's actual cap, which spyre-inference lowers per graph.
-* **Did the solver finish?** The header warns when a plan is `FEASIBLE` and not `OPTIMAL`, hit its time limit, or came from the fallback.
+* **Did the solver finish?** The header warns when a plan is `FEASIBLE` and not `OPTIMAL`, hit its time limit, or found no plan. On main that means the greedy fallback placed the buffers; with #7157 it means every buffer stayed in HBM.
 
 Two changes before merge:
 
@@ -358,7 +358,7 @@ torch-spyre env [--ffdc] [--check]
 2. **A1.** The exemption in torch-spyre, with the upstream PyTorch PR opened in parallel. This step is prototyped in draft PR [#6467](https://github.com/torch-spyre/torch-spyre/pull/6467).
 3. **Part E.** `env`, `env --check` and the build's `_build_info.json`. The bug-report template asks for `torch-spyre env` output.
 4. **Part D, A3, A4.** `torch-spyre repeat`, then repeatable compiles on top of it, then `torch-spyre bisect`.
-5. **A2.** One subsystem per PR, each with its "disable all" test, landing in the order LX residency, relayout, work division, fusion, optional passes, coarse tiling. Each is inserted at its place in the A2 search order, which is not the landing order.
+5. **A2.** One subsystem per PR, each with its "disable all" test, landing in the order LX residency, relayout, work division, fusion, optional passes, coarse tiling. Each is inserted at its place in the A2 search order, which is not the landing order. If #7157 merges first, the four solver subsystems are written against its optimization graph; written before it, they would be written twice.
 6. **Part C.** Intermediate hooks in the Spyre wrapper, then `compare --intermediates`; `--split` and `--no-lx` once the fusion and LX residency subsystems exist.
 7. **Validation** (see Metrics) and a debugging-guide page, "Debugging a compiler failure with `torch-spyre`".
 
@@ -377,7 +377,7 @@ Out of scope here: emitting `trace_structured` from Spyre passes for tlparse; `t
 ## **Drawbacks**
 
 * **A solver decision cannot be switched off in isolation.** Removing one candidate makes the solver re-plan, so the answer is "the failure needs candidate *m*", and the two plans can differ in more than that candidate. Two interacting decisions give the later of the two.
-* **Decision-site instrumentation is permanent code** in the allocator, the planner and the fusion pass. Each site is one call, but a new decision kind that misses it is silently not bisectable.
+* **Decision-site instrumentation is permanent code** in the allocator, the planner and the fusion pass. Each site is one call, but a new decision kind that misses it is silently not bisectable. #7157 would reduce the four solver subsystems to one filter on the solve facts; fusion and the optional passes keep their own sites.
 * **One-worker CP-SAT is slow on large graphs,** and its plans can differ from production plans. A defect that only appears in a plan the multi-worker search finds is invisible to the bisector; the A3 pre-check reports that case.
 * **The A1 patch touches PyTorch internals** until the upstream change lands, and needs re-checking on every PyTorch upgrade.
 * **`sdsc` parses formats it does not own.** The smoke test makes a format change a CI failure instead of a silent wrong report.
