@@ -18,14 +18,15 @@ is a job plan, and it has no host shape, no host dtype and no input/output role
 for any argument. So a process that holds only the folder, such as `spyre-cli`,
 has to be told what tensors to pass, and a wrong guess is not detected.
 
-This RFC proposes a **launch spec**: a JSON file,
-`spyreCodeDir/launch_spec.json`, that the compiler writes on every compile and
-`spyre-cli` reads. It records:
+This RFC proposes a **launch spec**: a JSON file, `spyreCodeDir/launch_spec.json`,
+that the compiler writes on every compile and `spyre-cli` reads.
 
+It records:
 - for each positional argument: role, host shape, host strides and offset, host
   dtype and device layout;
 - the size of the pool tensor the caller must pass, if any;
-- the bundle's runtime-slot descriptors.
+- the bundle's runtime-slot descriptors;
+- the torch-spyre version that wrote it.
 
 The Python API in `spyre-cli` is the primary consumer: `load_kernelspec`,
 `tensors_from_spec`, `check_tensors_against_spec` and `launch`. `spyre launch`
@@ -38,9 +39,9 @@ and whether it shaped the design.
 
 ## **Motivation**
 
-### Nothing checks the call against the kernel
+### Checking the tensors against the kernel expectation
 
-The CLI builds tensors from what the user types and passes them to the runner
+Today, spyre-cli builds tensors from what the user types and passes them to the runner
 ([`core.py`][m-cli-runner]) without knowing what the compiled kernel expects.
 The runtime checks only the number of arguments. A transposed shape or a wrong
 dtype launches and returns wrong data, so the call needs a description of the
@@ -52,7 +53,7 @@ stick. A tensor with the right shape and dtype in the default arrangement is
 then still the wrong input, so the description has to include the device layout
 too (case [A6](#cases-evaluated)).
 
-### A folder that serves many sizes
+### A kernel can serve many sizes
 
 Since [#5917][pr-5917] and [#6066][pr-6066], one binary can serve a declared
 size range: the tensor is declared with
@@ -71,7 +72,7 @@ kernel-cache path ([`async_compile.py`][m-cache-gate],
 [call][m-save-sk-call]), and the cache is off unless `SPYRE_KERNEL_CACHE=1`
 ([`config.py`][m-cache-flag]).
 
-### Where the information exists
+### Where can the information come from
 
 The host view of each argument (its shape, dtype and strides) lives on the
 buffer's [`FixedTiledLayout`][m-fixedtiled], which extends inductor's host
@@ -82,7 +83,7 @@ buffer's [`FixedTiledLayout`][m-fixedtiled], which extends inductor's host
 `device_dtype` and `stride_map`, and no host shape or dtype. After codegen the
 host view is gone.
 
-The OpSpec Lab rebuilds the same information in its own
+Similar effort in OpSpec Lab rebuilds the same information in its own
 [`ArgRecord`][m-argrecord] by observing the tensors passed to `.run()` during a
 capture run. So the information is needed, and today it comes only from a
 special run.
@@ -90,14 +91,14 @@ special run.
 There are two emitters, SDSC and KTIR ([`ktir_emitter`][m-ktir-flag]), and both
 produce the same loadable folder, so the contract has to be emitter-neutral.
 
-## **What the folder holds today**
+## **What the kernel folder holds today**
 
-Extracted from a compile of `torch.compile(a + b)` at `[10, 512]` fp16 with
+We extracted the information below from a compile of `torch.compile(a + b)` at `[10, 512]` fp16 with
 [#5081][pr-5081] at [`86ae782a`][pr-prev], with the kernel cache off. The folder holds
 `spyreCodeDir/` and, next to it, the compile-stage `bundle.mlir` and
 `sdsc_0.json`, which nothing reads at launch. [`prepare_kernel`][m-prepare-kernel]
 loads `spyreCodeDir/spyrecode.json` and `spyreCodeDir/init_binary.bin`; with
-[#5081][pr-5081], `spyreCodeDir/launch_spec.json` sits beside them.
+[#5081][pr-5081], `spyreCodeDir/launch_spec.json` (proposed) sits beside them.
 
 ### `spyrecode.json`
 
@@ -149,7 +150,7 @@ shortened, and the 60 derived values cut to the first three:
 }
 ```
 
-What each part is:
+In our understanding, this is what each piece of information tells us:
 
 | Part | What it is |
 |---|---|
@@ -171,8 +172,8 @@ The slot numbers and the count of derived values are not fixed for an op. This
 compile split the add across 20 cores; another compile of the same add split it
 across 2, and has 6 derived values and slots `[-7, -8, -9]`.
 
-There is no host shape, host dtype or input/output role for any argument, and
-nothing says which slot is an address and which is a size. The declared dynamic
+As mentioned above, there is no host shape, host dtype or input/output role for any argument, and
+nothing says which slot is an address and which is a size. In our experiment, for example a declared dynamic
 gelu's `spyrecode.json` also has three slots (two addresses and the loop count),
 and neither its symbol name `s77` nor its maximum `512` appears in it.
 
@@ -180,12 +181,11 @@ and neither its symbol name `s77` nor its maximum `512` appears in it.
 
 The device program the backend compiler produced. `InitTransfer` copies it into
 device memory once, when the kernel is loaded, and `ComputeOnDevice` runs it from
-there on every launch. It is a binary image whose format torch-spyre does not
-document. A launch does not change the file: per-launch values reach the program
+there on every launch. A launch does not change the file: per-launch values reach the program
 through the correction that `ComputeOnHost` builds. Nothing in it describes the
 kernel's arguments.
 
-### Which file knows what
+### What `launch_spec.json` adds
 
 | A launcher needs to know | `spyrecode.json` | `init_binary.bin` | `launch_spec.json` |
 |---|---|---|---|
@@ -245,7 +245,8 @@ whitespace compacted:
     {"kind": "kernel", "base_sym_idx": -1, "offset": 0, "arg_index": 2, "granularity": 0,
      "max_value": 0, "pytorch_sym": "", "core_idx": -1, "split_count": 0, "dim_index": -1,
      "outermost_loop": false}
-  ]
+  ],
+  "provenance": {"torch_spyre": "0.6.0.dev858+HEAD.g03667ed7"}
 }
 ```
 
@@ -254,8 +255,8 @@ hence `device_size [8, 10, 64]`. The three `symbol_kinds` entries describe the
 three `inputSym_` slots of `spyrecode.json`: each is the base address of one
 argument.
 
-And for a declared `for_each_tile` gelu over `[s77, 64]` (max 512, tile 64), from
-the same commit:
+Another example captured from the PR run for a declared `for_each_tile`
+gelu over `[s77, 64]` (max 512, tile 64), from the same commit:
 
 ```json
 {
@@ -287,16 +288,10 @@ the same commit:
      "max_value": 512, "pytorch_sym": "s77", "core_idx": -1, "split_count": 0, "dim_index": 0,
      "outermost_loop": true}
   ],
-  "symbols": {"s77": {}}
+  "symbols": {"s77": {}},
+  "provenance": {"torch_spyre": "0.6.0.dev858+HEAD.g03667ed7"}
 }
 ```
-
-The third slot is the loop count, read from `tensors[0].size(0)`, and
-`outermost_loop` marks it as the outermost loop of the nest
-([`SymbolKind`][m-symbolkind]). The layout is
-the reservation at the declared maximum, whatever size is bound at launch, so
-its `valid_elements` reports 512 rows. The output's shape reads `s77` because
-the producer folds the exact division ([`_fold_exact_divisions`][p-fold]).
 
 **Required** fields are ones a launch cannot be built without; a consumer that
 finds one missing refuses. **Optional** fields are for diagnostics only.
@@ -316,7 +311,7 @@ finds one missing refuses. **Optional** fields are for diagnostics only.
 | `symbol_kinds` | required when non-empty | the runtime-slot descriptors, one `dataclasses.asdict(`[`SymbolKind`][m-symbolkind]`)` per slot | implemented |
 | `symbols` | required when a shape names a symbol | the names a caller binds; proposed content `{name: {max_value, granularity}}` from the slots | implemented as `{name: {}}`; range proposed |
 | `emitter` | optional | `sdsc` or `ktir` | implemented |
-| `provenance` | optional | `{"torch_spyre": <version>}`: the torch-spyre that compiled the folder, so a reader running a different one can warn | proposed |
+| `provenance` | optional | `{"torch_spyre": <version>}`: the torch-spyre that compiled the folder ([`_launch_spec_provenance`][p-provenance]), so a reader running a different one warns ([`_warn_on_provenance`][p-warn-provenance]) | implemented |
 
 Field notes:
 
@@ -360,16 +355,19 @@ Field notes:
   open.
 * **Scalar operands**, such as the `2` in `x * 2`, become 0-d tensor arguments
   (`shape: []`) with their own slot.
-* **Provenance (proposed).** A folder can be launched by a different build than
-  the one that compiled it, and the slot kinds and layout names a build writes
-  can change between versions. The producer would record
-  `"provenance": {"torch_spyre": "0.6.0.dev858+HEAD.g03667ed7"}`, the version
-  string the kernel cache already keys on
-  ([`_get_torch_spyre_version`][m-ts-version]). `load_kernelspec` compares it
-  with the torch-spyre it runs on and warns when they differ. It never refuses:
-  `version` decides whether a spec can be read, and the layout check whether
-  tensors fit. A spec without the field loads without a warning, so no
-  `version` bump is needed.
+* **Provenance.** A folder can be launched by a different build than the one
+  that compiled it, and the slot kinds and layout names a build writes can
+  change between versions. The producer records the version string the kernel
+  cache already keys on ([`_get_torch_spyre_version`][m-ts-version]).
+  `load_kernelspec` compares it with the torch-spyre it runs on and warns with
+  `LaunchSpecVersionWarning` when they differ. It never refuses: `version`
+  decides whether a spec can be read, and the layout check whether tensors fit.
+  A spec without the field, or a build without a version, loads without a
+  warning, so no `version` bump is needed. The string is the one setuptools_scm
+  wrote into `torch_spyre/_version.py` at build time, so it names the build, not
+  the source: an editable install built at `main`'s `03667ed7` keeps reporting
+  `g03667ed7` after [#5081][pr-5081]'s commits are checked out over it, as in
+  the examples above.
 
 The `symbols` range is still proposed. For the gelu above it would be
 `{"s77": {"max_value": 512, "granularity": 64}}`, copied from the
@@ -501,6 +499,12 @@ Code: [`load_kernelspec`][p-load-kernelspec],
 [runner it feeds][p-runner-call], [`launch_from_cli`][p-launch-from-cli],
 [`launch`][p-launch], [`spyre launch`][p-cli].
 
+Provenance: [`_launch_spec_provenance`][p-provenance] and its
+[call][p-provenance-call] write it; [`_warn_on_provenance`][p-warn-provenance]
+checks it and warns with [`LaunchSpecVersionWarning`][p-version-warning]. The
+[`spyre-cli` README][p-readme-provenance] shows the warning and how to make it
+an error.
+
 The Python workflow requested in the [#5081][pr-5081] review:
 
 ```python
@@ -518,16 +522,147 @@ torch.testing.assert_close(tensors[1].cpu(), expected)
 `tensors_from_spec` need no check, because the spec is what they were built
 from.
 
-### Reuse by other producers (e.g. Triton)
+### `tensors_from_spec` and `check_tensors_against_spec`
 
-`SpyreAsyncCompile.triton()` raises `NotImplementedError`
-([`async_compile.py`][m-triton]), and `triton` is not installed in the Spyre
-image. The runner does not read the spec
-([`SpyreSDSCKernelRunner`][m-runner]); `spyre-cli` reads it and passes the
-runner the `symbol_kinds` it already accepts. So another producer that makes a
-loadable `spyreCodeDir/` needs one thing: to write a `LaunchSpec` into it
-through [`kernel_launchspec.py`][p-launch-spec]. Nothing changes on the runner
-side.
+A caller that holds only the folder gets its tensors from `tensors_from_spec`. A
+caller that already holds tensors asks `check_tensors_against_spec` whether the
+kernel accepts them. Neither writes a value. Both turn a recorded shape, stride
+or offset into numbers with the same [`resolve_shape`][p-unresolved], and both
+rebuild the recorded layout with the same [`spyre_layout`][p-spyre-layout], so
+tensors from `tensors_from_spec` pass the check for the same bindings and need
+no check.
+
+#### How `tensors_from_spec` prepares the tensors
+
+`tensors_from_spec(spec, bindings=None)` takes the `LaunchSpec` from
+`load_kernelspec` and returns uninitialised Spyre tensors in launch order
+([`tensors_from_spec`][p-tensors-from-spec]):
+
+1. **The pool.** When the caller passes the pool (`pool_size > 0`), a `uint8`
+   tensor of `pool_size` bytes comes first, as inductor's `call_kernel` passes
+   it.
+2. **The host view**, for each argument in `arg_index` order. Its shape,
+   strides and storage offset are resolved: an int stays, a symbol takes its
+   binding, and an unbound symbol or an expression (rule 3) raises
+   `ValueError`. A nonzero offset raises as well, since a rebuilt tensor cannot
+   sit at an offset into a larger storage.
+3. **The device layout.** `device_size`, `stride_map`, `device_dtype`,
+   `element_arrangement` and `valid_elements` go to the `SpyreTensorLayout`
+   constructor. A missing layout, a device dtype or arrangement this build does
+   not know, or values the constructor rejects raise `ValueError`; there is no
+   fallback to the default layout (B5).
+4. **The allocation**: the resolved shape and host strides, the recorded host
+   dtype and the rebuilt layout ([`_alloc`][p-alloc]).
+
+An error in any argument raises for the whole call, since a partial list
+cannot be launched.
+
+| | static folder | declared `for_each_tile` folder |
+|---|---|---|
+| shape and host strides | the recorded ints: `[10, 512]` and `[512, 1]` for the add | the symbol replaced by its binding: `["s77", 64]` with `{"s77": 256}` gives `[256, 64]` |
+| device layout | the recorded one, which covers exactly the shape (`device_size [8, 10, 64]`) | the recorded reservation at the slot's `max_value` (`device_size [1, 512, 64]`), whatever is bound, so a tensor bound below it is a partial view of its storage (rule 5) |
+| bindings | none needed; names the spec does not use are ignored | one per name in `symbols`. They are not checked against the slot's contract yet (rule 4): 200 and 576 allocate, and the runtime refuses both at launch (D6) |
+| writing the inputs | any copy | a host copy only, since the device `fill_` refuses a partial view (D10) |
+
+A bare `mark_dynamic` folder is a static folder whose spec still names the
+symbol (`['s7', 512]`, rule 1). Bound to another extent, it allocates a tensor
+the binary was not built for, and the check passes (D1).
+
+#### How `check_tensors_against_spec` checks tensors
+
+`check_tensors_against_spec(spec, tensors, bindings=None)` takes a `LaunchSpec`
+or the dict read from `launch_spec.json`, and every tensor the launch will
+pass, pool first ([`check_tensors_against_spec`][p-check]). It returns one
+message per problem, each naming the argument, or `[]`; a mismatch never
+raises. In order:
+
+1. **Count.** There must be `len(spec.args)`, plus one for a caller-passed pool.
+   Otherwise that is the only problem returned, because the positions no longer
+   line up (A1).
+2. **Pool.** The first tensor holds `pool_size` bytes.
+3. **Each argument**, in `arg_index` order:
+   1. Its shape, strides and offset are resolved as in `tensors_from_spec`. An
+      unbound symbol or an expression is reported, and the argument's other
+      checks are skipped.
+   2. **Shape**: exactly the resolved one. The same extents in another order are
+      called out as a likely transpose (A2).
+   3. **Host strides and offset**, when the shape matches: strides are compared
+      for dimensions larger than 1, since torch leaves a size-1 stride
+      arbitrary, and the offset exactly (B1, B2)
+      ([`_stride_mismatch`][p-stride-mismatch]).
+   4. **On the device**: a tensor with no Spyre layout is reported, and its
+      remaining checks are skipped.
+   5. **Device dtype**: the recorded `device_dtype`. A different host dtype on
+      the same device dtype is not a problem but warns with `UserWarning` (A4).
+      With no layout recorded, the host dtype is compared instead.
+   6. **Layout**: the recorded layout is rebuilt as in `tensors_from_spec` (one
+      it cannot rebuild is reported) and compared by placement, the `(device_size, stride_map)` pairs without the
+      size-1 device dimensions, which never move an address (B6). With the same
+      placement, the element arrangement must match as well (B4)
+      ([`_layout_mismatch`][p-layout-mismatch]).
+
+| | static folder | declared `for_each_tile` folder |
+|---|---|---|
+| shape and host strides | the recorded ones | the bound ones. With no binding, each argument that names the symbol is reported unbound; bindings are not inferred from the tensors yet (D8) |
+| the layout a tensor must have | the recorded one. For the add, `a.to("spyre")` of a `[10, 512]` host tensor has it; for a kernel compiled against another layout only a tensor built in that layout does (A6) | the reservation at exactly the slot's `max_value`, resized to the binding. A plain allocation at the bound extent has another layout and is reported (D9) |
+| bindings | none | as for `tensors_from_spec` |
+
+Measured at [`02d63f11`][pr-commit] with the two folders of
+[The launch spec](#the-launch-spec). The add, with the caller's own tensors,
+the first one transposed:
+
+```python
+spec = spyre_cli.load_kernelspec(add_folder)
+mine = [a.t().contiguous().to("spyre"), b.to("spyre"),
+        torch.empty(10, 512, dtype=torch.float16, device="spyre")]
+for problem in spyre_cli.check_tensors_against_spec(spec, mine):
+    print(problem)
+```
+
+```text
+arg 0 (input): expected shape [10, 512], got [512, 10] -- same extents in a different order (transposed?)
+arg 0 (input): expected layout device_size=[8, 10, 64] stride_map=[64, 512, 1], got device_size=[1, 512, 64] stride_map=[10, 10, 1] -- the tensor is packed differently along the sticks, so the launch would return wrong data
+```
+
+The gelu bound at 256 rows: a reservation at the slot's maximum, a plain
+allocation at 256 rows, and the reservation with no binding:
+
+```python
+spec = spyre_cli.load_kernelspec(gelu_folder)
+dyn = {0: {"min": 128, "max": 512, "granularity": 64}}
+y = torch.empty(512, 64, dtype=torch.float16).to("spyre", dynamic=dyn); y.resize_((256, 64))
+o = torch.empty(512, 64, dtype=torch.float16).to("spyre", dynamic=dyn); o.resize_((256, 64))
+print(spyre_cli.check_tensors_against_spec(spec, [y, o], {"s77": 256}))
+plain = [torch.empty(256, 64, dtype=torch.float16, device="spyre") for _ in range(2)]
+print(spyre_cli.check_tensors_against_spec(spec, plain, {"s77": 256})[0])
+print(spyre_cli.check_tensors_against_spec(spec, [y, o])[0])
+```
+
+```text
+[]
+arg 0 (input): expected layout device_size=[1, 512, 64] stride_map=[64, 64, 1], got device_size=[1, 256, 64] stride_map=[64, 64, 1] -- the tensor is packed differently along the sticks, so the launch would return wrong data
+arg 0 (input): dimension 's77' is symbolic and unbound (known symbols: ['s77'])
+```
+
+#### What a passing check does not establish
+
+Tensors from `tensors_from_spec`, or `[]` from the check, make the launch
+well-formed. Measured at [`02d63f11`][pr-commit], they do not establish:
+
+* which data goes to which argument. The add's two inputs passed swapped give
+  `[]`; positions follow the kernel's call order, which can differ from the
+  traced function's (C3);
+* that an output does not alias an input. One tensor passed as both inputs and
+  the output gives `[]`. `x + x` is a valid call, so aliasing is not refused;
+* that the runtime accepts the binding, or that the binary takes the symbol at
+  all (the two tables above);
+* the values, which are not read;
+* where a sharded argument is placed, which the spec does not record
+  ([Unresolved questions](#unresolved-questions)).
+
+### Reuse by other producers
+
+Any producer that makes a loadable `spyreCodeDir/` needs one thing: to write a `LaunchSpec` into it through [`kernel_launchspec.py`][p-launch-spec]. `spyre-cli` reads it and passes the runner the `symbol_kinds` it already accepts. Nothing changes on the runner side.
 
 ### Rollout
 
@@ -538,7 +673,7 @@ side.
 | 3 | dynamic dims: `--bind` and expression folding (done); slot ranges and binding checks; traced size for size-specific kernels | in progress |
 | 4 | layout fidelity: `valid_elements`, host strides and offset, layout comparison without size-1 dims and with the arrangement, failing closed, `input_output`, all-or-nothing specs | done ([#5081][pr-5081]) |
 | 5 | `--list`/`--kernel` for multi-kernel folders, `kernel_provenance` for profiler joins | not started |
-| 6 | `provenance`: the torch-spyre version that compiled the folder, and a warning when `spyre-cli` runs on another | proposed |
+| 6 | `provenance`: the torch-spyre version that compiled the folder, and a warning when `spyre-cli` runs on another | done ([#5081][pr-5081]) |
 
 Input files and numerical verification are not part of the launch spec: the
 review on [#5081][pr-5081] asked for the Python API first, where the caller owns
@@ -638,7 +773,7 @@ measured there; the rest had the same result.
 
 * **Infer the interface from `spyrecode.json` at launch.** Rejected: it is a job
   plan with no host shape, dtype or role, and it does not say which slot is an
-  address and which is a size (see [What the folder holds today](#what-the-folder-holds-today)).
+  address and which is a size (see [What the kernel folder holds today](#what-the-kernel-folder-holds-today)).
   `prepare_kernel` reads nothing else.
 * **Extend the OpSpec Lab to cover launching.** Rejected: a capture run is a
   heavier prerequisite than a compile, and its artifact is executable Python.
@@ -726,8 +861,6 @@ Open:
   spec record the placement, or should the producer write no spec for such a
   kernel? Sharded kernels run only in a multi-chunk device mode today, so this
   has not been tried on the card.
-* **KTIR folders.** The spec is written on the KTIR path, but no KTIR folder has
-  been launched from it on the card. KTIR has no symbolic trip counts today.
 
 Out of scope: numerical validation, a non-PyTorch launcher that reads the spec,
 and any change to how `torch.compile` lowers or schedules.
@@ -774,7 +907,11 @@ Changes from the first revision:
 * Host data is captured in `codegen_kernel` and passed as `launch_args=`.
 * New sections: what the folder holds today, the Python API, reuse by other
   producers, dynamic dimensions, and cases evaluated.
-* Proposed: a `provenance` field with the torch-spyre version.
+* A `provenance` field records the torch-spyre version, and `spyre-cli` warns
+  when it runs on another.
+* New section: how `tensors_from_spec` prepares tensors and how
+  `check_tensors_against_spec` checks them, for static and declared dynamic
+  folders, and what a passing check does not establish.
 
 <!-- torch-spyre PRs and issues -->
 [pr-4060]: https://github.com/torch-spyre/torch-spyre/pull/4060
@@ -820,7 +957,6 @@ Changes from the first revision:
 [m-prepare-kernel]: https://github.com/torch-spyre/torch-spyre/blob/03667ed786379e46e6d4f0c87a4b991dd5a3e0d0/torch_spyre/_C.pyi#L600
 [m-py-ctors]: https://github.com/torch-spyre/torch-spyre/blob/03667ed786379e46e6d4f0c87a4b991dd5a3e0d0/torch_spyre/csrc/module.cpp#L592-L604
 [m-py-eq]: https://github.com/torch-spyre/torch-spyre/blob/03667ed786379e46e6d4f0c87a4b991dd5a3e0d0/torch_spyre/csrc/module.cpp#L584
-[m-runner]: https://github.com/torch-spyre/torch-spyre/blob/03667ed786379e46e6d4f0c87a4b991dd5a3e0d0/torch_spyre/execution/kernel_runner.py#L110-L202
 [m-runner-legacy]: https://github.com/torch-spyre/torch-spyre/blob/03667ed786379e46e6d4f0c87a4b991dd5a3e0d0/torch_spyre/execution/kernel_runner.py#L196-L202
 [m-runner-typed]: https://github.com/torch-spyre/torch-spyre/blob/03667ed786379e46e6d4f0c87a4b991dd5a3e0d0/torch_spyre/execution/kernel_runner.py#L154-L167
 [m-save-sk]: https://github.com/torch-spyre/torch-spyre/blob/03667ed786379e46e6d4f0c87a4b991dd5a3e0d0/torch_spyre/execution/kernel_cache.py#L895-L902
@@ -830,7 +966,6 @@ Changes from the first revision:
 [m-ts-version]: https://github.com/torch-spyre/torch-spyre/blob/03667ed786379e46e6d4f0c87a4b991dd5a3e0d0/torch_spyre/execution/kernel_cache.py#L226-L236
 [m-tensorarg]: https://github.com/torch-spyre/torch-spyre/blob/03667ed786379e46e6d4f0c87a4b991dd5a3e0d0/torch_spyre/_inductor/op_spec.py#L272-L355
 [m-tensorarg-schema]: https://github.com/torch-spyre/torch-spyre/blob/03667ed786379e46e6d4f0c87a4b991dd5a3e0d0/torch_spyre/_inductor/kernel_provenance.py#L76
-[m-triton]: https://github.com/torch-spyre/torch-spyre/blob/03667ed786379e46e6d4f0c87a4b991dd5a3e0d0/torch_spyre/execution/async_compile.py#L447-L451
 [m-types-map]: https://github.com/torch-spyre/torch-spyre/blob/03667ed786379e46e6d4f0c87a4b991dd5a3e0d0/torch_spyre/csrc/types_mapping.h#L65-L72
 [m-wrapper-alloc]: https://github.com/torch-spyre/torch-spyre/blob/03667ed786379e46e6d4f0c87a4b991dd5a3e0d0/torch_spyre/_inductor/wrapper.py#L105-L111
 [m-wrapper-sharded]: https://github.com/torch-spyre/torch-spyre/blob/03667ed786379e46e6d4f0c87a4b991dd5a3e0d0/torch_spyre/_inductor/wrapper.py#L95-L102
@@ -858,6 +993,11 @@ Changes from the first revision:
 [p-load-launch-spec]: https://github.com/dushyantbehl/torch-spyre/blob/02d63f115f527c56332956d6e6d6e3ca248418cc/torch_spyre/_inductor/codegen/kernel_launchspec.py#L332-L359
 [p-pool-resolve]: https://github.com/dushyantbehl/torch-spyre/blob/02d63f115f527c56332956d6e6d6e3ca248418cc/torch_spyre/execution/async_compile.py#L288
 [p-pool-tests]: https://github.com/dushyantbehl/torch-spyre/blob/02d63f115f527c56332956d6e6d6e3ca248418cc/tests/inductor/test_kernel_launchspec.py#L360-L366
+[p-provenance]: https://github.com/dushyantbehl/torch-spyre/blob/02d63f115f527c56332956d6e6d6e3ca248418cc/torch_spyre/execution/async_compile.py#L250-L259
+[p-provenance-call]: https://github.com/dushyantbehl/torch-spyre/blob/02d63f115f527c56332956d6e6d6e3ca248418cc/torch_spyre/execution/async_compile.py#L293
+[p-readme-provenance]: https://github.com/dushyantbehl/torch-spyre/blob/02d63f115f527c56332956d6e6d6e3ca248418cc/extensions/spyre-cli/README.md#L87-L109
+[p-version-warning]: https://github.com/dushyantbehl/torch-spyre/blob/02d63f115f527c56332956d6e6d6e3ca248418cc/extensions/spyre-cli/spyre_cli/launch_spec.py#L76-L77
+[p-warn-provenance]: https://github.com/dushyantbehl/torch-spyre/blob/02d63f115f527c56332956d6e6d6e3ca248418cc/extensions/spyre-cli/spyre_cli/launch_spec.py#L89-L107
 [p-readme]: https://github.com/dushyantbehl/torch-spyre/blob/02d63f115f527c56332956d6e6d6e3ca248418cc/extensions/spyre-cli/README.md
 [p-record]: https://github.com/dushyantbehl/torch-spyre/blob/02d63f115f527c56332956d6e6d6e3ca248418cc/torch_spyre/_inductor/spyre_kernel.py#L1561-L1604
 [p-record-call]: https://github.com/dushyantbehl/torch-spyre/blob/02d63f115f527c56332956d6e6d6e3ca248418cc/torch_spyre/_inductor/spyre_kernel.py#L2032
