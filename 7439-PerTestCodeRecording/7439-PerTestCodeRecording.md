@@ -129,7 +129,7 @@ torch-spyre/
 ├── tests/oot_framework/run_test.sh              (chg)  --record flag
 ├── Makefile                                     (chg)  RECORD_DIR
 ├── setup.py                                     (chg)  TORCH_SPYRE_COVERAGE_BUILD=1
-├── torch_spyre/csrc/coverage_hook.cpp           (new)  compiled only with that build flag
+├── torch_spyre/csrc/coverage_hook.cpp           (new)  the hook, built as libspyre_cov_hook.so only with that build flag
 ├── .github/actions/run-test-suite/action.yml    (chg)  record_dir input
 ├── .github/workflows/_test_matrix.yaml          (chg)  record input, traced build job, artifact upload
 ├── .github/workflows/runtests_nightly.yaml      (chg)  record: true
@@ -165,7 +165,8 @@ Repository rules the new code follows: Apache 2.0 header on every file, 88-colum
     {"repo": "hf-adapters", "path": "/work/.venv/lib/python3.12/site-packages/hf_adapters",
      "sha": null, "version": "0.9.1"}
   ],
-  "libs": [{"name": "_C.so", "build_id": "b3a9..."}]
+  "libs": [{"name": "_C.so", "build_id": "b3a9..."}],
+  "blobs": "blobs.json"
 }
 ```
 
@@ -186,6 +187,10 @@ One JSONL file per process, `<dir>/<pid>.jsonl`. The first line is a header
 * `cxx` maps a traced library to function offsets from its load base; `lost` counts what the hook could not
   place, so absence is never claimed when `lost > 0`.
 * Paths are absolute in the recording and made repo-relative by `pack` using `roots`.
+* `blobs.json` (written next to the manifest) maps every in-root file to its **git blob hash** (`sha1("blob <size>\0" + bytes)`),
+  computed from the file bytes at record time. It needs no git checkout, so it works for code installed as a wheel, and
+  it is the exact-match key for freshness: a consumer compares the recorded blob with the blob of the file at the commit it asks
+  about, and a match means the recorded behaviour is of that exact source.
 * No argument values, environment, tensor data or file contents are recorded. Phase 1 does not record files
   read, programs started, dependency functions or kernel launches.
 
@@ -514,7 +519,7 @@ def record(args):
         print("spyre-coverage: not recording (needs Python 3.12 and a working recorder)", file=sys.stderr)
         os.execvp(args.command[0], args.command)
     os.makedirs(out, exist_ok=True)
-    write_manifest(out, args)
+    write_manifest(out, args)  # manifest.json and blobs.json
     os.execvpe(args.command[0], args.command, env)
 
 
@@ -565,8 +570,11 @@ Build switch, in `setup.py` next to the existing `EXTRA_CXX_FLAGS`:
 +    ]
 ```
 
-and the hook is compiled into the same extension when that variable is set (so a process that does not use
-the recorder still loads the library; no `LD_PRELOAD` is needed):
+and the hook is built as its own small shared library, `libspyre_cov_hook.so`, shipped with the traced wheel and
+listed as a dependency (`DT_NEEDED`) of every traced library. One hook object means **one epoch table for all
+traced libraries**, so a native library that is not part of this repository can opt in with the same two
+flags and report into the same per-test set. A process that does not use the recorder still loads it (an
+empty `enter` call per function entry), and no `LD_PRELOAD` is needed:
 
 ```cpp
 // torch_spyre/csrc/coverage_hook.cpp -- built only with TORCH_SPYRE_COVERAGE_BUILD=1.
@@ -623,14 +631,14 @@ __attribute__((no_instrument_function)) size_t spyre_cov_switch(uintptr_t* out, 
 
 `cxx.py` reads it once per test through `ctypes.CDLL(None)` (the symbols are in the already loaded
 `_C.so`), turns each address into an offset from the library's load base using `/proc/self/maps`, and writes
-`{"cxx": {"_C.so": [offsets]}, "lost": n}` into the test's record. `pack` turns offsets into demangled names
+`{"cxx": {"<library>": [offsets]}, "lost": n}`, one key per traced library (the hook records absolute addresses; the reader maps each to its library from `/proc/self/maps`) into the test's record. `pack` turns offsets into demangled names
 with `nm -S --defined-only -C` and a binary search over the symbol table, checked against the `build_id`
 in the manifest so a rebuilt library can never be decoded with the wrong table.
 
 ### Channels: adding kinds of data later without redesign
 
 What is recorded is a set of independent **channels**, switched on by a flag. The first release ships
-`functions` (default), `lines` and `cxx_functions`; call edges, durations, files read, programs started and
+`functions` (default), `lines`, `cxx_functions` and `libs`; call edges, durations, files read, programs started and
 kernel launches are designed for here but built only when a consumer needs them. Adding one then means a new
 recorder module, a new payload key and, for a new shape, one new table, with no change to what exists.
 
@@ -639,7 +647,7 @@ recorder module, a new payload key and, for a new shape, one new table, with no 
 Expensive channels can be limited to some tests: `--channels edges,durations --only-tests <file of node ids>`,
 so a profile of one leg or one test never costs the nightly.
 
-**In the recording.** Each channel owns one key in a record (`f` functions, `l` lines, `cxx` C++ functions;
+**In the recording.** Each channel owns one key in a record (`f` functions, `l` lines, `cxx` C++ functions, `lb` shared libraries loaded;
 later `e` edges, `d` durations, `r` files read, `p` programs, `k` kernels). The header line and
 `manifest.json` list the enabled channels and each one's own `v`. Rules that keep it extensible:
 
@@ -653,7 +661,7 @@ later `e` edges, `d` durations, `r` files read, `p` programs, `k` kernels). The 
 
 | Shape | Channels | Table | Row |
 |---|---|---|---|
-| Set of ids | `functions`, `lines`, `cxx_functions`, later `files`, `kernels` | `test_coverage` (exists above) | per (run, test, file, channel): bitmap of symbol ids or line numbers |
+| Set of ids | `functions`, `lines`, `cxx_functions`, `libs`, later `files`, `kernels` | `test_coverage` (exists above) | per (run, test, file, channel): bitmap of symbol ids or line numbers |
 | Edges | later `edges` | `test_edges` (reserved) | per (run, test, caller_id, callee_id): `calls` |
 | Durations | later `durations` | `test_timing` (reserved) | per (run, test, symbol_id): `calls`, `total_ns`, `self_ns`, `max_ns` |
 
@@ -672,6 +680,23 @@ CREATE TABLE test_timing (ts DateTime, run_id UUID, test_ord UInt32, code_repo L
     code_sha LowCardinality(String), path String, symbol_id UInt32, calls UInt64,
     total_ns UInt64, self_ns UInt64, max_ns UInt64)
 ENGINE = MergeTree PARTITION BY toYYYYMM(ts) ORDER BY (code_repo, path, run_id, test_ord);
+```
+
+**`libs`.** One entry per shared library the test process had mapped, read once per process at exit from the loader's
+memory map (Linux), so it costs nothing per test. Ids are `code_symbols` rows of kind `lib`. It is the coarsest evidence that a test
+reaches a native library, available without building that library with the hook.
+
+**Bridges between libraries (reserved).** A static link from code in one library or repository to code in another (a native
+function calling an exported function of a lower library, a Python import of another package) is a different shape from a
+per-test set, so it gets its own table when a consumer needs it, keyed like `code_symbols`:
+
+```sql
+-- reserved, created when a consumer needs it
+CREATE TABLE code_bridges (ts DateTime, kind LowCardinality(String),   -- call | reloc | py_import
+    src_repo LowCardinality(String), src_sha LowCardinality(String), src_path String, src_symbol_id UInt32,
+    dst_repo LowCardinality(String), dst_sha LowCardinality(String), dst_path String, dst_symbol_id UInt32,
+    provenance LowCardinality(String))
+ENGINE = MergeTree PARTITION BY toYYYYMM(ts) ORDER BY (dst_repo, dst_path, dst_symbol_id);
 ```
 
 **In ingest.** `coverage_runs.channels` records what a run has, so a reader asks for a channel and can
@@ -779,7 +804,8 @@ CREATE TABLE IF NOT EXISTS code_symbols
     path       String,                           -- repo-relative; C++: lib:<name>
     symbol_id  UInt32,                           -- rank in the file's sorted symbol list
     symbol     String,                           -- qualified name; C++: demangled
-    kind       LowCardinality(String),           -- py | cxx
+    kind       LowCardinality(String),           -- py | cxx | cxx_export | lib
+    blob_sha   String DEFAULT '',                -- git blob hash of the file as recorded; '' if unknown
     line_start UInt32 DEFAULT 0,                 -- a diff's changed lines map to symbols without re-parsing
     line_end   UInt32 DEFAULT 0
 )
@@ -1246,8 +1272,9 @@ To resolve in this RFC:
 * Which cadence for hf-adapters and spyre-inference: both run their PR matrix on push to main and have no
   scheduled run of it; recording one push a day needs a gate (the API-based "already recorded today" check
   is one option), or a scheduled run costs extra card time.
-* How a recording gets a commit for code installed as a wheel (`torch_spyre` seen from hf-adapters or
-  spyre-inference): from the wheel's build metadata if it carries a sha, otherwise those rows are skipped.
+* Code installed as a wheel (`torch_spyre` seen from hf-adapters or spyre-inference) has no checkout: rows carry the file's
+  blob hash and the wheel's version, and a consumer matches by blob hash and falls back to name. Whether `code_sha` should be
+  empty for such rows or set from the wheel's build metadata when it has one.
 * Attribution inside a long-lived vLLM engine process (see "Use in hf-adapters and spyre-inference").
 * Whether `--also` (code outside the repo) should be on by default for the two downstream repos.
 * Name of the extension and the tables (`spyre-coverage` / `coverage_*` here).
@@ -1260,7 +1287,7 @@ To resolve through the implementation (Phase 0):
   with out-of-root code re-firing it was about 3x slower at 10,000 out-of-root functions).
 * Overhead on a real card leg; the proxies here are CPU and overstate fixed per-test cost for card-bound legs.
 * `-finstrument-functions` on the real extension under gcc 14: that inlined functions are reported, binary
-  size, thread-pool behaviour, more than one traced library (the hook has one epoch table).
+  size, thread-pool behaviour, and two traced libraries sharing the one hook object (addresses must be reported with the library they belong to).
 * Whether setting the cache environment variables per test is honoured by inductor and triton once imported.
 * Whether `coverage.nodeid` survives `run_test.sh`'s JUnit shard merge.
 * Dynamo guards and frame evaluation with the recorder on real models (a toy backend showed no change in
